@@ -9,6 +9,7 @@
 import base64
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -17,12 +18,14 @@ from datetime import datetime, timezone
 
 DISCORD_API = "https://discord.com/api/v10"
 GITEE_API = "https://gitee.com/api/v5"
+GOOGLE_TRANSLATE_API = "https://translate.googleapis.com/translate_a/single"
 USER_AGENT = "DiscordBot (https://github.com/dc-to-qq-relay, 1.0)"
 
 MAX_QUEUE_SIZE = int(os.getenv("MAX_QUEUE_SIZE", "30"))
 MAX_IMAGES_PER_MSG = int(os.getenv("MAX_IMAGES_PER_MSG", "3"))
 MAX_IMAGE_BYTES = int(os.getenv("MAX_IMAGE_BYTES", str(2 * 1024 * 1024)))  # 单图上限 2MB
 INITIAL_SEND_LATEST = os.getenv("INITIAL_SEND_LATEST", "true").lower() == "true"
+ENABLE_TRANSLATE = os.getenv("ENABLE_TRANSLATE", "true").lower() == "true"
 
 
 def require_env(name: str) -> str:
@@ -140,6 +143,79 @@ def discord_fetch_messages(channel_id: str, bot_token: str, after_id: str | None
     return data
 
 
+def _needs_zh_translation(text: str) -> bool:
+    if not text or not text.strip():
+        return False
+    # 去掉 URL、Discord 提及标签与标点后统计字母与汉字
+    cleaned = re.sub(r"https?://\S+", "", text)
+    cleaned = re.sub(r"<[@#!&a-zA-Z0-9:_]+>", "", cleaned)
+    cjk_count = len(re.findall(r"[\u4e00-\u9fff]", cleaned))
+    latin_count = len(re.findall(r"[A-Za-zÀ-ÿ]", cleaned))
+    if latin_count < 6:
+        return False
+    if cjk_count > 0 and cjk_count >= latin_count * 0.45:
+        return False
+    return True
+
+
+def _translate_chunk_zh(chunk: str) -> str:
+    params = urllib.parse.urlencode({
+        "client": "gtx",
+        "sl": "auto",
+        "tl": "zh-CN",
+        "dt": "t",
+        "q": chunk,
+    })
+    url = f"{GOOGLE_TRANSLATE_API}?{params}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; DC2QQTranslator/1.0)"},
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if isinstance(data, list) and data and isinstance(data[0], list):
+        return "".join(part[0] for part in data[0] if isinstance(part, list) and part and part[0])
+    return ""
+
+
+def translate_to_zh(text: str) -> str:
+    """在 GitHub Actions 海外环境调用免费 Google Translate 接口自动翻译为简体中文。"""
+    if not ENABLE_TRANSLATE or not _needs_zh_translation(text):
+        return ""
+    try:
+        # 按段落分片（单次 <= 1600 字符），保留换行结构
+        paragraphs = text.split("\n")
+        chunks = []
+        buf = []
+        buf_len = 0
+        for line in paragraphs:
+            if buf and buf_len + len(line) + 1 > 1600:
+                chunks.append("\n".join(buf))
+                buf = [line]
+                buf_len = len(line)
+            else:
+                buf.append(line)
+                buf_len += len(line) + 1
+        if buf:
+            chunks.append("\n".join(buf))
+
+        translated_parts = []
+        for chunk in chunks:
+            if not chunk.strip():
+                translated_parts.append(chunk)
+                continue
+            translated = _translate_chunk_zh(chunk)
+            translated_parts.append(translated or chunk)
+
+        result = "\n".join(translated_parts).strip()
+        if result and result != text.strip():
+            return result
+    except Exception as exc:
+        print(f"[WARN] 自动中文翻译失败（将保留原文）: {exc}")
+    return ""
+
+
 def format_discord_message(msg: dict, channel_id: str, channel_name: str = "") -> dict:
     """提取 Discord 消息正文、Embeds 卡片与图片附件。"""
     author_obj = msg.get("author") or {}
@@ -199,6 +275,8 @@ def format_discord_message(msg: dict, channel_id: str, channel_name: str = "") -
     if not text and not images_b64:
         text = "[收到一条空消息或暂不支持的特殊组件]"
 
+    text_zh = translate_to_zh(text) if text and not text.startswith("[收到一条空消息") else ""
+
     return {
         "id": str(msg["id"]),
         "channel_id": str(channel_id),
@@ -206,6 +284,7 @@ def format_discord_message(msg: dict, channel_id: str, channel_name: str = "") -
         "author": author,
         "timestamp": msg.get("timestamp", ""),
         "text": text,
+        "text_zh": text_zh,
         "images_b64": images_b64,
     }
 
